@@ -24,7 +24,7 @@ from rich.progress import (
 from rich.table import Table
 
 from .checker import DEFAULT_JUDGES, ProxyChecker
-from .exporter import export_csv, export_json, export_txt
+from .exporter import StreamingExporter
 from .models import Anonymity, CheckResult, Proxy, ProxyType
 from .scraper import ProxyScraper, _parse_lines
 
@@ -176,21 +176,6 @@ def _parse_types(s: str) -> List[ProxyType]:
     return out or [ProxyType.HTTP]
 
 
-def _filter(results: Sequence[CheckResult], args) -> List[CheckResult]:
-    out: List[CheckResult] = []
-    for r in results:
-        if args.alive_only and not r.alive:
-            continue
-        if args.anonymity and r.anonymity.value != args.anonymity:
-            continue
-        if args.max_latency is not None and (
-            r.latency_ms is None or r.latency_ms > args.max_latency
-        ):
-            continue
-        out.append(r)
-    return out
-
-
 def _print_summary(results: Sequence[CheckResult], top_n: int) -> None:
     alive = [r for r in results if r.alive]
     dead = [r for r in results if not r.alive]
@@ -308,8 +293,25 @@ async def _run(args) -> int:
     else:
         console.print("[yellow]Could not determine local IP — anonymity may be inaccurate.[/yellow]")
 
+    exporter = StreamingExporter(
+        txt_path=str(args.output_txt) if args.output_txt else None,
+        json_path=str(args.output_json) if args.output_json else None,
+        csv_path=str(args.output_csv) if args.output_csv else None,
+        alive_only=args.alive_only,
+        anonymity=args.anonymity,
+        max_latency_ms=args.max_latency,
+    )
+    if exporter.any_open:
+        targets = ", ".join(
+            str(p)
+            for p in (args.output_txt, args.output_json, args.output_csv)
+            if p is not None
+        )
+        console.print(f"Streaming alive proxies to: [bold]{targets}[/bold]")
+
     results: List[CheckResult] = []
     alive_count = 0
+    written_count = 0
 
     progress = Progress(
         SpinnerColumn(),
@@ -317,6 +319,7 @@ async def _run(args) -> int:
         BarColumn(),
         MofNCompleteColumn(),
         TextColumn("alive=[green]{task.fields[alive]}[/green]"),
+        TextColumn("saved=[cyan]{task.fields[saved]}[/cyan]"),
         TextColumn("•"),
         TimeElapsedColumn(),
         TextColumn("•"),
@@ -325,29 +328,40 @@ async def _run(args) -> int:
         transient=False,
     )
 
-    with progress:
-        task = progress.add_task("checking", total=len(deduped), alive=0)
+    try:
+        with progress:
+            task = progress.add_task("checking", total=len(deduped), alive=0, saved=0)
 
-        def cb(r: CheckResult) -> None:
-            nonlocal alive_count
-            if r.alive:
-                alive_count += 1
-            progress.update(task, advance=1, alive=alive_count)
+            def cb(r: CheckResult) -> None:
+                nonlocal alive_count, written_count
+                if r.alive:
+                    alive_count += 1
+                if exporter.any_open:
+                    try:
+                        if exporter.write(r):
+                            written_count += 1
+                    except Exception:
+                        log.exception("streaming export failed for %s", r.proxy)
+                progress.update(task, advance=1, alive=alive_count, saved=written_count)
 
-        results = await checker.check_many(deduped, progress_cb=cb)
+            results = await checker.check_many(deduped, progress_cb=cb)
+    finally:
+        exporter.close()
 
-    filtered = _filter(results, args)
     _print_summary(results, args.top)
 
     if args.output_txt:
-        n = export_txt(filtered, str(args.output_txt))
-        console.print(f"Wrote [bold]{n}[/bold] proxies to [bold]{args.output_txt}[/bold]")
+        console.print(
+            f"Wrote [bold]{exporter.txt_count}[/bold] proxies to [bold]{args.output_txt}[/bold]"
+        )
     if args.output_json:
-        n = export_json(filtered, str(args.output_json), alive_only=args.alive_only)
-        console.print(f"Wrote [bold]{n}[/bold] entries to [bold]{args.output_json}[/bold]")
+        console.print(
+            f"Wrote [bold]{exporter.json_count}[/bold] entries to [bold]{args.output_json}[/bold]"
+        )
     if args.output_csv:
-        n = export_csv(filtered, str(args.output_csv), alive_only=args.alive_only)
-        console.print(f"Wrote [bold]{n}[/bold] rows to [bold]{args.output_csv}[/bold]")
+        console.print(
+            f"Wrote [bold]{exporter.csv_count}[/bold] rows to [bold]{args.output_csv}[/bold]"
+        )
 
     return 0 if any(r.alive for r in results) else 1
 

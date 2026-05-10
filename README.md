@@ -16,6 +16,10 @@ terminal UI.
 - High concurrency (configurable) with a live `rich` progress bar.
 - Exports results to **txt**, **json** and **csv** with filters
   (`--alive-only`, `--max-latency`, `--anonymity ...`).
+- **Streaming output**: each alive proxy is appended to the output files
+  the moment it's verified, so the files grow in real time. You can
+  `tail -f alive.txt` while the job is running, and partial results
+  survive `Ctrl-C` or a crash.
 - Usable as a CLI (`proxyhunter`) **or** as a Python library.
 
 ## Install
@@ -88,6 +92,19 @@ python -m proxyhunter --limit 200 --top 10
 | `--output-csv`       | Write a CSV with all columns. |
 | `--top N`            | How many fastest proxies to print on screen. |
 | `-v / -vv`           | Increase log verbosity. |
+
+### Streaming output
+
+When you pass `-o`, `--output-json`, or `--output-csv`, results are written
+**incrementally** as each proxy is verified, not buffered until the end:
+
+- `*.txt` — one `scheme://host:port` line appended per alive proxy.
+- `*.csv` — header written immediately; one row appended per alive proxy.
+- `*.json` — written as a JSON array opened on start; the closing `]` is
+  written when the run finishes (or on `Ctrl-C` via the cleanup path).
+
+So you can `tail -f alive.txt` (or watch the file size) during a long run
+and start using the proxies the moment the first one comes back alive.
 
 ## Library usage
 
